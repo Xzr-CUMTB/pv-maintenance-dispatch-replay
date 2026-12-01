@@ -1,0 +1,5 @@
+numpy==1.26.4
+pandas==2.2.3
+pyarrow==20.0.0
+pvlib==0.13.0
+tzdata==2025.2

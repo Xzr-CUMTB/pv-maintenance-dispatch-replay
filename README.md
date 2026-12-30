@@ -31,7 +31,13 @@ The conditional GFS comparison uses the same new-event table and its matched arc
 python -B reproduce.py --cases data/new_event_4.parquet --gfs data/gfs_points.csv --out outputs/gfs
 ```
 
-The [input schema and provenance](data_sources.md) describe the required cohort files. Run with precomputed physical columns to use the executor without a native thermal library. Conversion from aligned weather and shortwave fields uses Liljegren's reference kernel through `lwbgt` 1.2.1. For hourly or GFS point conversion, install `lwbgt==1.2.1` in a Python 3.10 or newer environment, then set `LWBGT_LIBRARY` to the absolute path of its bundled shared library. This is `lwbgt.dll` on Windows, `liblwbgt.so` on Linux or `liblwbgt.dylib` on macOS when supported by the package.
+The [input schema and provenance](data_sources.md) describe the required cohort files. Replays with precomputed physical columns need no thermal library. For hourly weather conversion or GFS forecasts, use Python 3.10 or newer and install the optional [`lwbgt` NumPy interface](https://github.com/zyf0717/lwbgt#numpy-arrays) alongside the requirements:
+
+```sh
+python -m pip install "lwbgt[numpy]==1.6.0"
+```
+
+The package loads its bundled library automatically. Conversion uses the same Liljegren v1 kernel as the original `lwbgt` 1.2.1 calculation.
 
 | Component | Code | Numeric output |
 |---|---|---|

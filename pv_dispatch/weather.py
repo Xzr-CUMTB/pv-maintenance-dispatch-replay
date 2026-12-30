@@ -1,8 +1,4 @@
-"""Bulk reference ABI v1; apply the same midpoint, units and optical geometry as P00."""
-import ctypes as ct
-from functools import lru_cache
-import os
-import struct
+"""Apply the same midpoint, units and optical geometry as P00."""
 
 import numpy as np
 import pandas as pd
@@ -13,34 +9,27 @@ from .executor import F
 
 CFG = dict(day_min_deg=5, tilt_deg=30, azimuth_deg=180, albedo=0.2)
 
-IN=np.dtype([(k,"i4") for k in ("year","month","day","hour","minute","utc_offset","average","urban")]+
-            [(k,"f8") for k in ("lat","lon","ghi","pressure","temp","rh","wind","height","inversion")],align=True)
-OUT_TYPE=np.dtype([("status","i4")]+[(k,"f4") for k in ("wind","tg","tnw","psych","wbgt")],align=True)
-assert IN.itemsize==104 and OUT_TYPE.itemsize==24
+
+def _calculate_batch(**columns):
+    # Replays with precomputed weather do not require lwbgt.
+    from lwbgt.numpy import calculate_batch
+
+    return calculate_batch(kernel="v1", psychrometric=False, **columns)
 
 
-@lru_cache(maxsize=1)
-def load_kernel():
-    source = os.environ.get("LWBGT_LIBRARY")
-    if not source:
-        raise RuntimeError("Set LWBGT_LIBRARY to the lwbgt 1.2.1 shared library for weather conversion.")
-    lib = ct.CDLL(source)
-    function = lib.lwbgt_calc_batch_ex_v1
-    function.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint32]
-    function.restype = ct.c_int
-    return function
-
-
-def kernel(records):
-    out=np.zeros(len(records),dtype=OUT_TYPE)
-    if len(records) and load_kernel()(records.ctypes.data,out.ctypes.data,len(records),1)!=0:
-        raise ValueError("Liljegren batch rejected")
-    return out
 def reference():
-    a=np.array([(2024,4,15,14,30,8,60,1,1.3521,103.8198,742,1008.4,32.1,68,2.8,10,-.4)],dtype=IN)
-    got=kernel(a)[0]
-    assert got["status"]==0 and abs(got["wbgt"]-struct.unpack("<f",bytes.fromhex("59020242"))[0])<1e-3
-    return float(got["wbgt"])
+    got = _calculate_batch(
+        year=2024, month=4, day=15, hour=14, minute=30, gmt_offset_hours=8,
+        averaging_minutes=60, urban=1, latitude_deg_north=1.3521, longitude_deg_east=103.8198,
+        solar_w_m2=742, pressure_hpa=1008.4, air_temperature_c=32.1,
+        relative_humidity_percent=68, wind_speed_m_s=2.8, wind_height_m=10,
+        vertical_temperature_difference_c=-0.4,
+    )
+    wbgt = float(got["wbgt_c"])
+    assert got["status"] == 0 and abs(wbgt - 32.50229263305664) < 1e-3
+    return wbgt
+
+
 def derive(frame,tilt=None):
     x=frame.reset_index(drop=True).copy()
     t=pd.DatetimeIndex(x.utc)+pd.Timedelta(minutes=30)
@@ -57,17 +46,25 @@ def derive(frame,tilt=None):
     x["solar_elevation_deg"]=elev
     rh=pvlib.atmosphere.rh_from_tdew(x.temp_c,x.dew_c)
     good=x[["temp_c","dew_c","wind_ms","pressure_hpa","ghi"]].notna().all(axis=1)&rh.between(.01,101)&(x.wind_ms>=0)&(x.ghi>=0)&x.pressure_hpa.between(300,1100)
-    a=np.zeros(int(good.sum()),dtype=IN);tm=t[good]
-    for k in ["year","month","day","hour","minute"]:a[k]=getattr(tm,k)
-    for k,source in [("lat","pv_lat"),("lon","pv_lon"),("ghi","ghi"),("pressure","pressure_hpa"),("temp","temp_c"),("wind","wind_ms")]:
-        a[k]=x.loc[good,source]
-    a["rh"]=rh[good].clip(upper=100);a["height"]=10;a["inversion"]=1
-    result=kernel(a)
-    x["wbgt_status"]=-99
-    x.loc[good,"wbgt_status"]=result["status"]
-    for var,field in [("wbgt_c","wbgt"),("tnw_c","tnw"),("tg_c","tg")]:
-        x[var]=np.nan
-        x.loc[good,var]=np.where(result["status"]==0,result[field],np.nan)
+
+    x["wbgt_status"] = -99
+    x[["wbgt_c", "tnw_c", "tg_c"]] = np.nan
+    tm = t[good]
+    if tm.empty:
+        return x
+
+    # The UTC timestamps already mark interval midpoints.
+    result = _calculate_batch(
+        year=tm.year, month=tm.month, day=tm.day, hour=tm.hour, minute=tm.minute,
+        gmt_offset_hours=0, averaging_minutes=0, urban=0,
+        latitude_deg_north=x.loc[good, "pv_lat"], longitude_deg_east=x.loc[good, "pv_lon"],
+        solar_w_m2=x.loc[good, "ghi"], pressure_hpa=x.loc[good, "pressure_hpa"],
+        air_temperature_c=x.loc[good, "temp_c"], relative_humidity_percent=rh[good].clip(upper=100),
+        wind_speed_m_s=x.loc[good, "wind_ms"], wind_height_m=10, vertical_temperature_difference_c=1,
+    )
+    x.loc[good, "wbgt_status"] = result["status"]
+    for var, field in [("wbgt_c", "wbgt_c"), ("tnw_c", "natural_wet_bulb_c"), ("tg_c", "globe_temperature_c")]:
+        x.loc[good, var] = np.where(result["status"] == 0, result[field], np.nan)
     return x
 
 
